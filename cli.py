@@ -28,7 +28,7 @@ import io
 if sys.stdout.encoding and sys.stdout.encoding.upper() != "UTF-8":
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-from web_collector import WebCollector, export_json, export_markdown, export_text
+from web_collector import WebCollector, export_json, export_markdown, export_text, export_excel
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,7 +48,7 @@ def setup_parser() -> argparse.ArgumentParser:
     # fetch
     p_fetch = sub.add_parser("fetch", help="采集单页")
     p_fetch.add_argument("url", help="目标 URL")
-    p_fetch.add_argument("-f", "--format", choices=["markdown", "json", "text"],
+    p_fetch.add_argument("-f", "--format", choices=["markdown", "json", "text", "excel"],
                          default="markdown", help="输出格式 (默认 markdown)")
     p_fetch.add_argument("-o", "--output", help="输出文件路径 (默认输出到终端)")
     p_fetch.add_argument("--encoding", help="强制指定编码 (如 gbk, utf-8)")
@@ -65,7 +65,7 @@ def setup_parser() -> argparse.ArgumentParser:
     # batch
     p_batch = sub.add_parser("batch", help="批量采集 (从文件读取 URL)")
     p_batch.add_argument("file", help="包含 URL 的文本文件 (每行一个)")
-    p_batch.add_argument("-f", "--format", choices=["json", "markdown"],
+    p_batch.add_argument("-f", "--format", choices=["json", "markdown", "excel"],
                          default="json", help="输出格式 (默认 json)")
     p_batch.add_argument("-o", "--output", required=True, help="输出文件路径")
     p_batch.add_argument("--encoding", help="强制指定编码")
@@ -91,6 +91,8 @@ def cmd_fetch(args: argparse.Namespace):
             export_json(page, args.output)
         elif args.format == "markdown":
             export_markdown(page, args.output)
+        elif args.format == "excel":
+            export_excel(page, args.output)
         else:
             export_text(page, args.output)
         print(f"✅ 已保存到: {args.output}")
@@ -156,6 +158,8 @@ def cmd_batch(args: argparse.Namespace):
         }
         with open(args.output, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+    elif args.format == "excel":
+        export_excel(results, args.output)
     else:
         combined = []
         for r in results:

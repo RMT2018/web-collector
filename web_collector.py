@@ -8,7 +8,11 @@ import json
 import logging
 from urllib.parse import urljoin, urlparse
 from dataclasses import dataclass, field, asdict
-from typing import Optional
+from typing import Optional, Union
+
+import openpyxl
+from openpyxl.styles import Font, Alignment, PatternFill
+from openpyxl.utils import get_column_letter
 
 import requests
 from bs4 import BeautifulSoup, Tag
@@ -195,3 +199,110 @@ def export_text(page: CollectedPage, filepath: str):
     with open(filepath, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     logger.info(f"导出纯文本: {filepath}")
+
+
+def export_excel(pages: Union[CollectedPage, list[CollectedPage]], filepath: str):
+    """导出为 Excel 文件（xlsx），包含概况/链接/图片/元数据 四个工作表"""
+    if isinstance(pages, CollectedPage):
+        pages = [pages]
+
+    wb = openpyxl.Workbook()
+
+    _excel_write_summary(wb, pages)
+    _excel_write_links(wb, pages)
+    _excel_write_images(wb, pages)
+    _excel_write_meta(wb, pages)
+
+    wb.save(filepath)
+    logger.info(f"导出 Excel: {filepath} ({len(pages)} 页)")
+
+
+# ── Excel 内部辅助 ──────────────────────────────────────────
+
+def _excel_style_header(ws, headers: list[str]):
+    """写入表头并应用样式"""
+    for col, h in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=col, value=h)
+        cell.font = Font(bold=True, color="ffffff")
+        cell.fill = PatternFill("solid", fgColor="4472C4")
+        cell.alignment = Alignment(horizontal="center")
+    ws.freeze_panes = "A2"
+
+
+def _excel_auto_width(ws):
+    """自动调整列宽"""
+    for col_cells in ws.columns:
+        max_len = max((len(str(c.value or "")) for c in col_cells), default=0)
+        ws.column_dimensions[get_column_letter(col_cells[0].column)].width = min(max_len + 4, 80)
+
+
+def _excel_write_summary(wb, pages: list[CollectedPage]):
+    """概况工作表"""
+    ws = wb.active
+    ws.title = "概况"
+    headers = ["URL", "标题", "状态码", "描述", "链接数", "图片数", "正文字数"]
+    _excel_style_header(ws, headers)
+
+    for i, p in enumerate(pages, 2):
+        ws.cell(row=i, column=1, value=p.url)
+        ws.cell(row=i, column=2, value=p.title)
+        ws.cell(row=i, column=3, value=p.status_code)
+        ws.cell(row=i, column=4, value=p.meta.get("description", ""))
+        ws.cell(row=i, column=5, value=len(p.links))
+        ws.cell(row=i, column=6, value=len(p.images))
+        ws.cell(row=i, column=7, value=len(p.text))
+
+    _excel_auto_width(ws)
+
+
+def _excel_write_links(wb, pages: list[CollectedPage]):
+    """链接工作表"""
+    ws = wb.create_sheet("链接")
+    headers = ["来源URL", "序号", "链接文字", "URL"]
+    _excel_style_header(ws, headers)
+
+    row = 2
+    for p in pages:
+        for idx, link in enumerate(p.links, 1):
+            ws.cell(row=row, column=1, value=p.url)
+            ws.cell(row=row, column=2, value=idx)
+            ws.cell(row=row, column=3, value=link["text"])
+            ws.cell(row=row, column=4, value=link["url"])
+            row += 1
+
+    _excel_auto_width(ws)
+
+
+def _excel_write_images(wb, pages: list[CollectedPage]):
+    """图片工作表"""
+    ws = wb.create_sheet("图片")
+    headers = ["来源URL", "序号", "URL", "Alt文字"]
+    _excel_style_header(ws, headers)
+
+    row = 2
+    for p in pages:
+        for idx, img in enumerate(p.images, 1):
+            ws.cell(row=row, column=1, value=p.url)
+            ws.cell(row=row, column=2, value=idx)
+            ws.cell(row=row, column=3, value=img["url"])
+            ws.cell(row=row, column=4, value=img.get("alt", ""))
+            row += 1
+
+    _excel_auto_width(ws)
+
+
+def _excel_write_meta(wb, pages: list[CollectedPage]):
+    """元数据工作表"""
+    ws = wb.create_sheet("元数据")
+    headers = ["来源URL", "名称", "内容"]
+    _excel_style_header(ws, headers)
+
+    row = 2
+    for p in pages:
+        for k, v in p.meta.items():
+            ws.cell(row=row, column=1, value=p.url)
+            ws.cell(row=row, column=2, value=k)
+            ws.cell(row=row, column=3, value=v)
+            row += 1
+
+    _excel_auto_width(ws)
