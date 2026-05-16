@@ -1,0 +1,197 @@
+"""
+WebCollector - 网页信息采集核心模块
+支持内容提取、链接采集、图片采集、元数据采集、CSS选择器精准提取
+"""
+
+import re
+import json
+import logging
+from urllib.parse import urljoin, urlparse
+from dataclasses import dataclass, field, asdict
+from typing import Optional
+
+import requests
+from bs4 import BeautifulSoup, Tag
+from markdownify import markdownify as md
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class CollectedPage:
+    """单页采集结果"""
+    url: str
+    title: str = ""
+    text: str = ""
+    markdown: str = ""
+    html: str = ""
+    links: list = field(default_factory=list)
+    images: list = field(default_factory=list)
+    meta: dict = field(default_factory=dict)
+    status_code: int = 0
+    error: Optional[str] = None
+
+
+class WebCollector:
+    """网页采集器"""
+
+    def __init__(self, headers: Optional[dict] = None, timeout: int = 30, verify_ssl: bool = True):
+        self.session = requests.Session()
+        self.session.headers.update(headers or {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/125.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        })
+        self.timeout = timeout
+        self.verify_ssl = verify_ssl
+
+    def fetch(self, url: str, encoding: Optional[str] = None) -> CollectedPage:
+        """抓取单页"""
+        page = CollectedPage(url=url)
+        try:
+            resp = self.session.get(url, timeout=self.timeout, verify=self.verify_ssl)
+            page.status_code = resp.status_code
+            resp.raise_for_status()
+
+            # 自动检测编码
+            if encoding:
+                resp.encoding = encoding
+            elif resp.apparent_encoding:
+                resp.encoding = resp.apparent_encoding
+
+            page.html = resp.text
+            self._parse_page(page, resp.text, url)
+            logger.info(f"采集成功: {url} ({len(page.text)} chars)")
+        except requests.RequestException as e:
+            page.error = str(e)
+            logger.error(f"采集失败: {url} - {e}")
+        return page
+
+    def fetch_batch(self, urls: list[str], encoding: Optional[str] = None) -> list[CollectedPage]:
+        """批量抓取"""
+        results = []
+        for url in urls:
+            results.append(self.fetch(url, encoding))
+        return results
+
+    def fetch_with_selector(self, url: str, selector: str, attr: Optional[str] = None,
+                            encoding: Optional[str] = None) -> list[str]:
+        """用 CSS 选择器提取特定元素"""
+        page = self.fetch(url, encoding)
+        if page.error:
+            return []
+        soup = BeautifulSoup(page.html, "lxml")
+        elements = soup.select(selector)
+        if attr:
+            return [e.get(attr, "") for e in elements if isinstance(e, Tag)]
+        return [e.get_text(strip=True) for e in elements]
+
+    def _parse_page(self, page: CollectedPage, html: str, base_url: str):
+        """解析 HTML"""
+        soup = BeautifulSoup(html, "lxml")
+
+        # title
+        if soup.title and soup.title.string:
+            page.title = soup.title.string.strip()
+
+        # meta
+        for tag in soup.find_all("meta"):
+            name = tag.get("name") or tag.get("property") or ""
+            content = tag.get("content", "")
+            if name and content:
+                page.meta[name.strip()] = content.strip()
+
+        # 移除无用标签
+        for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+            tag.decompose()
+
+        # 正文文本
+        body = soup.find("body")
+        if body:
+            page.text = body.get_text(separator="\n", strip=True)
+        else:
+            page.text = soup.get_text(separator="\n", strip=True)
+
+        # 转 Markdown - 用 body 内容
+        body_html = str(soup.find("body")) if soup.find("body") else html
+        page.markdown = md(body_html, heading_style="ATX", strip=["script", "style"])
+
+        # 链接
+        seen_links = set()
+        for a_tag in soup.find_all("a", href=True):
+            href = a_tag["href"].strip()
+            full_url = urljoin(base_url, href)
+            parsed = urlparse(full_url)
+            # 过滤锚点/空链接
+            if parsed.scheme in ("http", "https") and full_url not in seen_links:
+                seen_links.add(full_url)
+                page.links.append({
+                    "url": full_url,
+                    "text": a_tag.get_text(strip=True) or parsed.path,
+                })
+
+        # 图片
+        seen_images = set()
+        for img in soup.find_all("img", src=True):
+            src = img["src"].strip()
+            full_url = urljoin(base_url, src)
+            if full_url not in seen_images:
+                seen_images.add(full_url)
+                page.images.append({
+                    "url": full_url,
+                    "alt": img.get("alt", ""),
+                })
+
+    def close(self):
+        self.session.close()
+
+
+def export_json(page: CollectedPage, filepath: str):
+    """导出为 JSON"""
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(asdict(page), f, ensure_ascii=False, indent=2)
+    logger.info(f"导出 JSON: {filepath}")
+
+
+def export_markdown(page: CollectedPage, filepath: str, include_meta: bool = True):
+    """导出为 Markdown"""
+    lines = []
+    if page.title:
+        lines.append(f"# {page.title}\n")
+    if include_meta and page.meta:
+        lines.append("## 元数据\n")
+        for k, v in page.meta.items():
+            lines.append(f"- **{k}**: {v}")
+        lines.append("")
+    if page.links:
+        lines.append(f"## 链接 ({len(page.links)} 个)\n")
+        for link in page.links[:50]:
+            lines.append(f"- [{link['text']}]({link['url']})")
+        if len(page.links) > 50:
+            lines.append(f"\n*...共 {len(page.links)} 个链接，仅展示前 50 个*\n")
+        lines.append("")
+    lines.append("## 正文\n")
+    lines.append(page.markdown)
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    logger.info(f"导出 Markdown: {filepath}")
+
+
+def export_text(page: CollectedPage, filepath: str):
+    """导出为纯文本"""
+    lines = []
+    if page.title:
+        lines.append(f"Title: {page.title}")
+    if page.meta.get("description"):
+        lines.append(f"Description: {page.meta['description']}")
+    lines.append(f"URL: {page.url}")
+    lines.append(f"Status: {page.status_code}")
+    lines.append("=" * 60)
+    lines.append(page.text)
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    logger.info(f"导出纯文本: {filepath}")

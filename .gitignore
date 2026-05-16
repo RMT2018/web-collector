@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# 采集输出（生成文件，不提交）
+*.json
+*.txt
+!requirements.txt
+!README.md
+
+# IDE
+.vscode/
+.idea/
+
+# 环境
+.env
+venv/
+.venv/
