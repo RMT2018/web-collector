@@ -28,7 +28,7 @@ import io
 if sys.stdout.encoding and sys.stdout.encoding.upper() != "UTF-8":
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-from web_collector import WebCollector, export_json, export_markdown, export_text, export_excel
+from web_collector import WebCollector, BrowserCollector, export_json, export_markdown, export_text, export_excel
 
 logging.basicConfig(
     level=logging.INFO,
@@ -53,6 +53,7 @@ def setup_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("-o", "--output", help="输出文件路径 (默认输出到终端)")
     p_fetch.add_argument("--encoding", help="强制指定编码 (如 gbk, utf-8)")
     p_fetch.add_argument("--timeout", type=int, default=30, help="请求超时秒数 (默认 30)")
+    p_fetch.add_argument("--browser", action="store_true", help="使用浏览器采集 (应对 JS 反爬)")
 
     # select
     p_sel = sub.add_parser("select", help="CSS 选择器提取")
@@ -69,6 +70,8 @@ def setup_parser() -> argparse.ArgumentParser:
                          default="json", help="输出格式 (默认 json)")
     p_batch.add_argument("-o", "--output", required=True, help="输出文件路径")
     p_batch.add_argument("--encoding", help="强制指定编码")
+    p_batch.add_argument("--timeout", type=int, default=30, help="请求超时秒数 (默认 30)")
+    p_batch.add_argument("--browser", action="store_true", help="使用浏览器采集 (应对 JS 反爬)")
 
     # links
     p_links = sub.add_parser("links", help="提取页面所有链接")
@@ -79,9 +82,14 @@ def setup_parser() -> argparse.ArgumentParser:
 
 
 def cmd_fetch(args: argparse.Namespace):
-    collector = WebCollector(timeout=args.timeout)
-    page = collector.fetch(args.url, encoding=args.encoding)
-    collector.close()
+    if args.browser:
+        collector = BrowserCollector(timeout=args.timeout)
+        page = collector.fetch(args.url)
+        collector.close()
+    else:
+        collector = WebCollector(timeout=args.timeout)
+        page = collector.fetch(args.url, encoding=args.encoding)
+        collector.close()
 
     if page.error:
         sys.exit(1)
@@ -137,8 +145,12 @@ def cmd_batch(args: argparse.Namespace):
         sys.exit(1)
 
     print(f"📋 准备批量采集 {len(urls)} 个 URL...")
-    collector = WebCollector()
-    results = collector.fetch_batch(urls, encoding=args.encoding)
+    if args.browser:
+        collector = BrowserCollector(timeout=args.timeout)
+        results = collector.fetch_batch(urls)
+    else:
+        collector = WebCollector()
+        results = collector.fetch_batch(urls, encoding=args.encoding)
     collector.close()
 
     success = [r for r in results if not r.error]

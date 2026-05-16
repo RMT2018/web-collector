@@ -20,6 +20,119 @@ from markdownify import markdownify as md
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/125.0.0.0 Safari/537.36"
+)
+
+
+def _parse_html(page: "CollectedPage", html: str, base_url: str):
+    """解析 HTML 并填充 page 的各个字段"""
+    soup = BeautifulSoup(html, "lxml")
+
+    if soup.title and soup.title.string:
+        page.title = soup.title.string.strip()
+
+    for tag in soup.find_all("meta"):
+        name = tag.get("name") or tag.get("property") or ""
+        content = tag.get("content", "")
+        if name and content:
+            page.meta[name.strip()] = content.strip()
+
+    for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+        tag.decompose()
+
+    body = soup.find("body")
+    if body:
+        page.text = body.get_text(separator="\n", strip=True)
+    else:
+        page.text = soup.get_text(separator="\n", strip=True)
+
+    body_html = str(soup.find("body")) if soup.find("body") else html
+    page.markdown = md(body_html, heading_style="ATX", strip=["script", "style"])
+
+    seen_links = set()
+    for a_tag in soup.find_all("a", href=True):
+        href = a_tag["href"].strip()
+        full_url = urljoin(base_url, href)
+        parsed = urlparse(full_url)
+        if parsed.scheme in ("http", "https") and full_url not in seen_links:
+            seen_links.add(full_url)
+            page.links.append({
+                "url": full_url,
+                "text": a_tag.get_text(strip=True) or parsed.path,
+            })
+
+    seen_images = set()
+    for img in soup.find_all("img", src=True):
+        src = img["src"].strip()
+        full_url = urljoin(base_url, src)
+        if full_url not in seen_images:
+            seen_images.add(full_url)
+            page.images.append({"url": full_url, "alt": img.get("alt", "")})
+
+
+class BrowserCollector:
+    """基于 Playwright 的浏览器采集器，可处理 JS 反爬挑战"""
+
+    def __init__(self, headless: bool = True, timeout: int = 30):
+        self.headless = headless
+        self.timeout_ms = timeout * 1000
+        self._playwright = None
+        self._browser = None
+
+    def _ensure_browser(self):
+        if self._playwright is None:
+            from playwright.sync_api import sync_playwright
+            self._playwright = sync_playwright().start()
+        if self._browser is None:
+            self._browser = self._playwright.chromium.launch(
+                headless=self.headless,
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+            )
+        return self._browser
+
+    def fetch(self, url: str, wait_until: str = "networkidle",
+              wait_time: int = 3000) -> "CollectedPage":
+        browser = self._ensure_browser()
+        context = browser.new_context(user_agent=DEFAULT_UA, locale="zh-CN")
+        page = context.new_page()
+        result = CollectedPage(url=url)
+
+        try:
+            page.goto(url, wait_until=wait_until, timeout=self.timeout_ms)
+            page.wait_for_timeout(wait_time)
+
+            result.status_code = 200
+            result.html = page.content()
+            _parse_html(result, result.html, url)
+            logger.info(f"浏览器采集成功: {url} ({len(result.text)} chars)")
+        except Exception as e:
+            result.error = str(e)
+            logger.error(f"浏览器采集失败: {url} - {e}")
+        finally:
+            context.close()
+
+        return result
+
+    def fetch_batch(self, urls: list[str], max_workers: int = 3) -> list["CollectedPage"]:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        results = [None] * len(urls)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(self.fetch, url): i for i, url in enumerate(urls)}
+            for f in as_completed(futures):
+                results[futures[f]] = f.result()
+        return results
+
+    def close(self):
+        if self._browser:
+            self._browser.close()
+            self._browser = None
+        if self._playwright:
+            self._playwright.stop()
+            self._playwright = None
+
 
 @dataclass
 class CollectedPage:
@@ -42,11 +155,7 @@ class WebCollector:
     def __init__(self, headers: Optional[dict] = None, timeout: int = 30, verify_ssl: bool = True):
         self.session = requests.Session()
         self.session.headers.update(headers or {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/125.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": DEFAULT_UA,
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         })
@@ -95,60 +204,7 @@ class WebCollector:
         return [e.get_text(strip=True) for e in elements]
 
     def _parse_page(self, page: CollectedPage, html: str, base_url: str):
-        """解析 HTML"""
-        soup = BeautifulSoup(html, "lxml")
-
-        # title
-        if soup.title and soup.title.string:
-            page.title = soup.title.string.strip()
-
-        # meta
-        for tag in soup.find_all("meta"):
-            name = tag.get("name") or tag.get("property") or ""
-            content = tag.get("content", "")
-            if name and content:
-                page.meta[name.strip()] = content.strip()
-
-        # 移除无用标签
-        for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
-            tag.decompose()
-
-        # 正文文本
-        body = soup.find("body")
-        if body:
-            page.text = body.get_text(separator="\n", strip=True)
-        else:
-            page.text = soup.get_text(separator="\n", strip=True)
-
-        # 转 Markdown - 用 body 内容
-        body_html = str(soup.find("body")) if soup.find("body") else html
-        page.markdown = md(body_html, heading_style="ATX", strip=["script", "style"])
-
-        # 链接
-        seen_links = set()
-        for a_tag in soup.find_all("a", href=True):
-            href = a_tag["href"].strip()
-            full_url = urljoin(base_url, href)
-            parsed = urlparse(full_url)
-            # 过滤锚点/空链接
-            if parsed.scheme in ("http", "https") and full_url not in seen_links:
-                seen_links.add(full_url)
-                page.links.append({
-                    "url": full_url,
-                    "text": a_tag.get_text(strip=True) or parsed.path,
-                })
-
-        # 图片
-        seen_images = set()
-        for img in soup.find_all("img", src=True):
-            src = img["src"].strip()
-            full_url = urljoin(base_url, src)
-            if full_url not in seen_images:
-                seen_images.add(full_url)
-                page.images.append({
-                    "url": full_url,
-                    "alt": img.get("alt", ""),
-                })
+        _parse_html(page, html, base_url)
 
     def close(self):
         self.session.close()
